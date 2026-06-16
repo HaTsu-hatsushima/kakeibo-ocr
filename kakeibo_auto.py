@@ -7,6 +7,7 @@ import argparse
 import datetime as dt
 import re
 import shutil
+from copy import copy
 from pathlib import Path
 from typing import Optional
 
@@ -205,6 +206,23 @@ def apply_medical_green_font(ws, row: int, category: str, is_card: bool, has_not
         ws.cell(row, col).font = MEDICAL_GREEN_FONT
 
 
+def apply_entry_font(ws, row: int, item: str, category: str, is_card: bool, has_note: bool) -> None:
+    target_cols = [2, CATEGORY_MAP[category]]
+    if is_card and category != "income":
+        target_cols.append(12)
+    if has_note:
+        target_cols.append(11)
+
+    for col in set(target_cols):
+        cell = ws.cell(row, col)
+        font = copy(cell.font)
+        font.color = Color(rgb="000000")
+        cell.font = font
+
+    if is_medical_item(item):
+        apply_medical_green_font(ws, row, category, is_card, has_note)
+
+
 def create_backup(path: Path) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     backup_path = path.with_name(f"{path.stem}.backup_{stamp}{path.suffix}")
@@ -212,10 +230,59 @@ def create_backup(path: Path) -> Path:
     return backup_path
 
 
-def choose_sheet(wb, default_sheet: Optional[str]) -> str:
+def parse_month_day(date_text: str) -> Optional[tuple[int, int]]:
+    normalized = normalize_date_text(date_text)
+    if normalized is None:
+        return None
+    month_s, day_s = normalized.split(".")
+    return int(month_s), int(day_s)
+
+
+def infer_year_for_month_day(month: int, day: int, now: dt.datetime) -> int:
+    candidates: list[tuple[float, int]] = []
+    for year in (now.year - 1, now.year, now.year + 1):
+        try:
+            date = dt.datetime(year, month, day)
+        except ValueError:
+            continue
+        candidates.append((abs((date - now).days), year))
+    if not candidates:
+        return now.year
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
+def accounting_period_from_date_text(date_text: str) -> Optional[tuple[int, int]]:
+    md = parse_month_day(date_text)
+    if md is None:
+        return None
+    month, day = md
+    year = infer_year_for_month_day(month, day, dt.datetime.now())
+    if day >= 20:
+        return year % 100, month
+    if month == 1:
+        return (year - 1) % 100, 12
+    return year % 100, month - 1
+
+
+def guess_sheet_from_date(wb, date_text: str) -> Optional[str]:
+    period = accounting_period_from_date_text(date_text)
+    if period is None:
+        return None
+    _, month = period
+    for ws in wb.worksheets:
+        if ws.title.startswith("R") and ws.title.endswith(f".{month}"):
+            return ws.title
+    return None
+
+
+def choose_sheet(wb, default_sheet: Optional[str], date_text: Optional[str] = None) -> str:
     month_sheets = [ws.title for ws in wb.worksheets if ws.title.startswith("R")]
     if default_sheet:
         return default_sheet
+    guessed_sheet = guess_sheet_from_date(wb, date_text or "")
+    if guessed_sheet:
+        return guessed_sheet
 
     print("入力先シート候補:")
     for name in month_sheets:
@@ -248,14 +315,14 @@ def main() -> int:
         return 1
 
     wb = load_workbook(target)
-    sheet_name = choose_sheet(wb, args.sheet)
+    date_text = args.date or ask("日付 (例: 4.30)")
+    sheet_name = choose_sheet(wb, args.sheet, date_text)
     if sheet_name not in wb.sheetnames:
         print(f"シートが見つかりません: {sheet_name}")
         return 1
 
     ws = wb[sheet_name]
 
-    date_text = args.date or ask("日付 (例: 4.30)")
     item = normalize_item_for_excel(args.item or ask("項目"))
     category = choose_category(args.category)
     amount = args.amount if args.amount is not None else ask_int("金額")
@@ -280,9 +347,16 @@ def main() -> int:
         ws.cell(row, 12).value = amount
     if note:
         ws.cell(row, 11).value = note
-    if is_medical_item(item):
-        apply_medical_green_font(ws, row, category, is_card_payment, bool(note))
+    apply_entry_font(ws, row, item, category, is_card_payment, bool(note))
     validate_date_column(ws)
+
+    print("入力プレビュー:")
+    print(f"- ファイル: {target}")
+    print(f"- シート: {sheet_name} / 行: {row}")
+    print(f"- 日付: {date_text} / 項目: {item}")
+    print(f"- カテゴリ: {category} / 金額: {amount} / クレカ: {'yes' if is_card_payment else 'no'}")
+    print(f"- 備考: {note if note else '(なし)'}")
+    print(f"- 文字色: {'医療機関のため緑' if is_medical_item(item) else '通常の黒'}")
 
     if args.backup:
         backup_path = create_backup(target)

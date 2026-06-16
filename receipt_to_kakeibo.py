@@ -1539,6 +1539,21 @@ def apply_takeda_green_font(ws, row: int, category: str, is_card: bool, has_note
         ws.cell(row, col).font = TAKEDA_GREEN_FONT
 
 
+def apply_standard_black_font(ws, row: int, category: str, is_card: bool, has_note: bool) -> None:
+    """通常店舗の入力が、直前行などの色を引き継がないよう黒文字に戻す。"""
+    target_cols = [2, CATEGORY_MAP[category]]
+    if is_card and category != "income":
+        target_cols.append(12)
+    if has_note:
+        target_cols.append(11)
+
+    for col in set(target_cols):
+        cell = ws.cell(row, col)
+        font = copy(cell.font)
+        font.color = Color(rgb="000000")
+        cell.font = font
+
+
 def should_highlight_amazon_note(note: str) -> bool:
     normalized = normalize_match_text(note)
     for product in AMAZON_HIGHLIGHT_PRODUCTS:
@@ -2000,6 +2015,7 @@ def process_single_image(
         ws.cell(row, 12).value = amount
     if note:
         ws.cell(row, 11).value = note
+    apply_standard_black_font(ws, row, category, is_card, bool(note))
     if store == "takeda_dental" or is_medical_item(item):
         apply_takeda_green_font(ws, row, category, is_card, bool(note))
     if store == "amazon_order" and should_highlight_amazon_note(note):
@@ -2009,6 +2025,20 @@ def process_single_image(
 
     try:
         validate_date_column(ws)
+        print("入力プレビュー:")
+        print(f"- ファイル: {book_path}")
+        print(f"- シート: {sheet_name} / 行: {row}")
+        print(f"- 日付: {date_text} / 項目: {item}")
+        print(f"- カテゴリ: {category} / 金額: {amount} / クレカ: {'yes' if is_card else 'no'}")
+        print(f"- 備考: {note if note else '(なし)'}")
+        if store == "takeda_dental" or is_medical_item(item):
+            print("- 文字色: 医療機関のため緑")
+        elif store == "amazon_order" and should_highlight_amazon_note(note):
+            print("- 文字色: Amazon強調対象のためオレンジ")
+        elif store == "iherb_order" and should_highlight_iherb_note(note):
+            print("- 文字色: iHerb強調対象のためオレンジ")
+        else:
+            print("- 文字色: 通常の黒")
         wb.save(book_path)
     except Exception as exc:
         if temp_path and temp_path.exists():
