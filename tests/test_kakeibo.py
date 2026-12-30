@@ -192,10 +192,16 @@ class KakeiboTests(unittest.TestCase):
     def test_backup_unreadable_stops_before_replacement(self):
         preview = manual.run(self.path, entry())
         original = workbook.digest(self.path)
+        directory = self.root / workbook.SPEC["backup_folder"]
+        directory.mkdir()
+        previous = {directory / f"synthetic.backup_2000010{day}_120000.xlsx" for day in range(1, 6)}
+        for backup in previous:
+            backup.touch()
         with patch("kakeibo_workbook.ZipFile", side_effect=OSError("cannot read backup")):
             with self.assertRaises(OSError):
                 manual.run(self.path, entry(), preview["approval_token"])
         self.assertEqual(workbook.digest(self.path), original)
+        self.assertEqual(set(directory.glob("*.xlsx")), previous)
 
     def test_backups_are_unique(self):
         original = workbook.digest(self.path)
@@ -203,6 +209,63 @@ class KakeiboTests(unittest.TestCase):
         b = workbook.back_up(self.path, original)
         self.assertNotEqual(a, b)
         self.assertEqual(workbook.digest(a), workbook.digest(b))
+
+    def test_save_keeps_first_five_backups_and_removes_only_oldest_on_sixth(self):
+        make_file(self.path, blanks=9)
+        directory = self.root / workbook.SPEC["backup_folder"]
+        created = []
+        for count in range(1, 7):
+            approval = manual.run(self.path, entry())["approval_token"]
+            result = manual.run(self.path, entry(), approval)
+            created.append(Path(result["backup"]))
+            self.assertEqual(set(directory.glob("*.xlsx")), set(created[-5:]), f"After backup {count}")
+
+    @unittest.skipUnless(os.name == "nt", "Windows file creation time test")
+    def test_backup_age_uses_named_timestamp_or_creation_time(self):
+        directory = self.root / workbook.SPEC["backup_folder"]
+        directory.mkdir()
+        oldest = directory / "synthetic.backup_formula_fix_20000101_120000.xlsx"
+        retained = {directory / f"synthetic.backup_2000010{day}_120000.xlsx" for day in range(2, 5)}
+        undated = directory / "synthetic.backup_20000101_fix27.xlsx"
+        protected = {directory / name for name in (
+            "synthetic.xlsx", "synthetic.backup_試作_20000101_010000.xlsx",
+            "synthetic.backup_20000101_010000_prototype.xlsx", "synthetic.backup_20000101_010000.xls",
+            "another.backup_20000101_010000.xlsx", "バックアップ一覧.md",
+            "synthetic.backup_notes.xlsx",
+        )}
+        for path in retained | protected | {oldest, undated}:
+            path.touch()
+        os.utime(undated, (347155200, 347155200))  # Old modification time, recent creation time.
+        nested = directory / "nested" / oldest.name
+        nested.parent.mkdir()
+        nested.touch()
+
+        approval = manual.run(self.path, entry())["approval_token"]
+        result = manual.run(self.path, entry(), approval)
+        self.assertFalse(oldest.exists())
+        self.assertEqual(set(directory.iterdir()), retained | protected | {
+            undated, nested.parent, Path(result["backup"]), directory / ".kakeibo-backup.lock",
+        })
+        self.assertTrue(nested.is_file())
+
+    def test_production_years_share_retention_pool(self):
+        directory = self.root / workbook.SPEC["backup_folder"]
+        directory.mkdir()
+        prior_year = self.root / "prior.xlsx"
+        current_year = self.root / "current.xlsx"
+        make_file(current_year)
+        old = [directory / f"prior.backup_2000010{day}_120000.xlsx" for day in range(1, 6)]
+        for path in old:
+            path.touch()
+        targets = {"workbook": str(prior_year), "next_year_book": str(current_year)}
+        with patch.dict(workbook.SPEC, production_targets=targets):
+            approval = manual.run(self.path, entry())["approval_token"]
+            trial_backup = Path(manual.run(self.path, entry(), approval)["backup"])
+            self.assertTrue(all(path.is_file() for path in old))
+
+            approval = manual.run(current_year, entry())["approval_token"]
+            new_backup = Path(manual.run(current_year, entry(), approval)["backup"])
+        self.assertEqual(set(directory.glob("*.xlsx")), set(old[1:]) | {new_backup, trial_backup})
 
     def test_open_excel_stops_before_backup(self):
         preview = manual.run(self.path, entry())

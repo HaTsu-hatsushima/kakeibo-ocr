@@ -55,6 +55,23 @@
     "preserved_double_row": 20
   },
   "backup_folder": "バックアップ",
+  "backup_retention": {
+    "location": "対象Excelの親フォルダー配下のバックアップフォルダー直下",
+    "keep_latest": 5,
+    "scope": "対象Excelの作業用バックアップ。同じ保管先の本番・翌年ブックは最新5件の枠を共有する。",
+    "working_name_formats": [
+      "<元名>.backup_YYYYMMDD-HHMMSS-ffffff_<32桁UUID>.xlsx",
+      "<元名>.backup_YYYYMMDD_HHMMSS.xlsx",
+      "<元名>.backup_formula_fix_YYYYMMDD_HHMMSS.xlsx",
+      "<元名>.backup_YYYYMMDD_fix<番号>.xlsx",
+      "<元名>.backup.xlsx"
+    ],
+    "oldest_first_by": ["ファイル名に含まれる有効な日時", "日時を特定できない場合はファイルの作成日時"],
+    "prototype_markers": ["試作", "プロトタイプ", "prototype"],
+    "protected": ["本番Excel", "試作と明示されたファイル", "バックアップ一覧.md"],
+    "prune_only_matching_regular_excel_files": true,
+    "stop_before_workbook_save_if_backup_creation_or_verification_fails": true
+  },
   "closing": {
     "keep_blank_rows": 2,
     "right_first_column": "P",

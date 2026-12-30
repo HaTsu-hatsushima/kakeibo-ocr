@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import uuid
 from contextlib import ExitStack, contextmanager
@@ -24,6 +25,7 @@ CATEGORIES = {key: ord(item["column"]) - 64 for key, item in SPEC["categories"].
 FOLDERS = {key: item["folder"] for key, item in SPEC["categories"].items()}
 FIRST_ROW = SPEC["entry"]["first_row"]
 ENTRY_COLS = (1, 2, *CATEGORIES.values(), 11, 12)
+BACKUP_RETENTION = SPEC["backup_retention"]
 
 
 def iso_date(value: str) -> date:
@@ -77,10 +79,10 @@ def assert_excel_closed(path: Path) -> None:
 
 
 def _backup_directory(path: Path) -> Path:
-    directory = path.parent / SPEC["backup_folder"]
+    directory = path.parent.resolve() / SPEC["backup_folder"]
     directory.mkdir(exist_ok=True)
-    if directory.resolve().parent != path.parent:
-        raise ValueError("バックアップフォルダーが対象Excelの親フォルダー外を参照しています。")
+    if directory.resolve() != directory:
+        raise ValueError("バックアップフォルダーが別の場所を参照しています。")
     return directory
 
 
@@ -90,8 +92,9 @@ def workbook_locks(paths):
     with ExitStack() as stack:
         for path in paths:
             assert_excel_closed(path)
-        for path in paths:
-            lock = stack.enter_context((_backup_directory(path) / f".{path.name}.lock").open("a+b"))
+        # Workbooks in the same folder share a retention pool.
+        for directory in sorted({_backup_directory(path) for path in paths}):
+            lock = stack.enter_context((directory / ".kakeibo-backup.lock").open("a+b"))
             lock.seek(0)
             if os.name == "nt":
                 import msvcrt
@@ -126,6 +129,63 @@ def back_up(path: Path, expected: str) -> Path:
         if created:
             target.unlink(missing_ok=True)
         raise
+
+
+def _backup_timestamp(timestamp, filename_format, metadata):
+    if timestamp is not None:
+        try:
+            return datetime.strptime(timestamp, filename_format).timestamp()
+        except ValueError:
+            pass
+    if hasattr(metadata, "st_birthtime"):
+        return metadata.st_birthtime
+    if os.name == "nt":
+        # Python 3.11 on Windows exposes creation time as st_ctime.
+        return metadata.st_ctime
+    raise OSError("バックアップの作成日時を取得できません。")
+
+
+def _prune_backups(directory: Path, new_backups: set[Path], books: set[Path]):
+    targets = SPEC["production_targets"]
+    production_books = {Path(targets[key]) for key in ("workbook", "next_year_book")}
+    if books & production_books:
+        books = books | production_books
+    prefixes = {re.escape(book.stem) for book in books
+                if book.parent == directory.parent and book.suffix.lower() == ".xlsx"}
+    if not prefixes:
+        return
+    name_pattern = re.compile(
+        rf"(?:{'|'.join(sorted(prefixes))})\.backup"
+        r"(?:_(?:(?P<current>[0-9]{8}-[0-9]{6}-[0-9]{6})_[0-9a-f]{32}"
+        r"|(?:formula_fix_)?(?P<legacy>[0-9]{8}_[0-9]{6})|[0-9]{8}_fix[0-9]+))?\.xlsx",
+        re.IGNORECASE,
+    )
+    candidates = []
+    for candidate in directory.iterdir():
+        match = name_pattern.fullmatch(candidate.name)
+        if not match or any(marker.casefold() in candidate.stem.casefold()
+                            for marker in BACKUP_RETENTION["prototype_markers"]):
+            continue
+        metadata = candidate.lstat()
+        if (not stat.S_ISREG(metadata.st_mode)
+                or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            continue
+        candidates.append((candidate, match, metadata))
+    keep = BACKUP_RETENTION["keep_latest"]
+    if len(candidates) <= keep:
+        return
+
+    def timestamp(item):
+        _, match, metadata = item
+        if match["current"] is not None:
+            return _backup_timestamp(match["current"], "%Y%m%d-%H%M%S-%f", metadata)
+        return _backup_timestamp(match["legacy"], "%Y%m%d_%H%M%S", metadata)
+
+    expired = sorted(candidates, key=timestamp)[:-keep]
+    if any(candidate in new_backups for candidate, _, _ in expired):
+        raise ValueError("作成直後のバックアップが保持範囲外です。日時を確認してください。")
+    for candidate, _, _ in expired:
+        candidate.unlink()
 
 
 def cell_state(cell):
@@ -216,6 +276,9 @@ def save_verified(changes):
                 raise ValueError("対象Excelが確認後に変更されました。再プレビューしてください。")
             backups[path] = back_up(path, original_hash)
             stages[path] = stage_verified(path, book)
+        for directory in sorted({backup.parent for backup in backups.values()}):
+            new_backups = {backup for backup in backups.values() if backup.parent == directory}
+            _prune_backups(directory, new_backups, set(backups))
         for path, (_, original_hash) in changes.items():
             assert_excel_closed(path)
             if digest(path) != original_hash:
