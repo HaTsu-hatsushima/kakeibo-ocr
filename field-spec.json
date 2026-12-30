@@ -1,0 +1,117 @@
+{
+  "production_targets": {
+    "workbook": "D:/5.Excel × Word ふぉる/家計簿/家計簿 R8.xlsx",
+    "receipt_root": "D:/5.Excel × Word ふぉる/家計簿 レシート保管庫/※未入力",
+    "active_sheet": "R8.12",
+    "next_year_book": "D:/5.Excel × Word ふぉる/家計簿/家計簿 R9.xlsx"
+  },
+  "period": {
+    "first_day": 20,
+    "last_day": 19,
+    "era_base_year": 2018
+  },
+  "columns": {
+    "date": "A",
+    "item": "B",
+    "balance": "J",
+    "note": "K",
+    "card": "L",
+    "transfer": "M",
+    "difference": "N"
+  },
+  "categories": {
+    "fixed": {
+      "column": "C",
+      "folder": "固定"
+    },
+    "hobby": {
+      "column": "D",
+      "folder": "趣味"
+    },
+    "food": {
+      "column": "E",
+      "folder": "食費"
+    },
+    "supplies": {
+      "column": "F",
+      "folder": "備品"
+    },
+    "gas": {
+      "column": "G",
+      "folder": "ガソリン"
+    },
+    "other": {
+      "column": "H",
+      "folder": "その他"
+    },
+    "income": {
+      "column": "I",
+      "folder": "収入"
+    }
+  },
+  "entry": {
+    "first_row": 6,
+    "normal_bottom": "thin",
+    "preserved_double_row": 20
+  },
+  "backup_folder": "バックアップ",
+  "closing": {
+    "keep_blank_rows": 2,
+    "right_first_column": "P",
+    "carry_cell": "N5",
+    "carry_label": "先月から繰り越し",
+    "summary_label": "残金",
+    "total_label": "合計",
+    "memo_position": "preserve original coordinates, including upper and lower blocks; stop on collisions",
+    "next_year_requires_explicit_file": true
+  },
+  "colors": {
+    "black": {
+      "rgb": "FF000000"
+    },
+    "medical": {
+      "theme": 6
+    },
+    "orange": {
+      "theme": 9,
+      "tint": -0.249977111117893
+    },
+    "medical_keywords": [
+      "医院",
+      "病院",
+      "内科",
+      "外科",
+      "歯科",
+      "薬局",
+      "クリニック"
+    ],
+    "confirmed_special_rows": {
+      "complete": "??????? complete????????????????????????B?????????K??????L????5???????? R8.3 B31/H31/K31/L31?R8.7 B15/H15/K15?",
+      "alaffia_shampoo": "既存例はB・F・K・Lがオレンジ。ほかのカテゴリ列の色は維持。"
+    },
+    "complete": {
+      "theme": 5
+    }
+  },
+  "amazon_subscription": {
+    "water": {
+      "matches": "天然水",
+      "category": "food",
+      "color": "black"
+    },
+    "castor_oil": {
+      "matches": "ひまし油",
+      "category": "supplies",
+      "color": "orange"
+    },
+    "price_field": "new_price"
+  },
+  "receipt_storage": {
+    "quantity_field": "quantity",
+    "count_rule": "sum the positive integer quantity shown on each receipt line by category",
+    "winner": "highest item count, regardless of price or bookkeeping allocation",
+    "amazon_subscription_tie_category": "supplies",
+    "other_ties": "hold until a category tied for the highest count is confirmed",
+    "missing_quantity_on_product_lines": "hold until confirmed"
+  }
+}

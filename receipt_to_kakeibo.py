@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python
+#!/usr/bin/env python
 """OCR receipt image and append one entry to kakeibo workbook."""
 
 from __future__ import annotations
@@ -7,46 +7,24 @@ import argparse
 import datetime as dt
 import tempfile
 import re
-import shutil
+import os
+import json
 import zipfile
 import unicodedata
 from pathlib import Path
 from typing import Optional
-from copy import copy
 
-from openpyxl import load_workbook
-from openpyxl.styles import Font
-from openpyxl.styles.colors import Color
 from PIL import Image, ImageOps
 import pytesseract
 
-CATEGORY_MAP = {
-    "fixed": 3,
-    "hobby": 4,
-    "food": 5,
-    "supplies": 6,
-    "gas": 7,
-    "other": 8,
-    "income": 9,
-}
-
-CATEGORY_FOLDER_JA = {
-    "fixed": "固定",
-    "hobby": "趣味",
-    "food": "食費",
-    "supplies": "備品",
-    "gas": "ガソリン",
-    "other": "その他",
-    "income": "収入",
-}
+from kakeibo_entries import apply_receipt_plan
+from kakeibo_workbook import FOLDERS, digest, period, sheet_for
 
 APOLLO_ITEM_NAME = "出光アポロ"
 TAKEDA_ITEM_NAME = "武田歯科"
 AMAZON_ITEM_NAME = "Amazon"
 IHERB_ITEM_NAME = "iHerb"
-TAKEDA_GREEN_FONT = Font(color=Color(type="theme", theme=6))
 MEDICAL_ITEM_KEYWORDS = ("医院", "病院", "内科", "外科", "整形外科", "歯科", "薬局", "クリニック")
-AMAZON_HIGHLIGHT_COLOR = Color(type="theme", theme=9, tint=-0.249977111117893)
 AMAZON_HIGHLIGHT_PRODUCTS = (
     "ビオレUVアクアリッチ",
     "VELUSひまし油300ml",
@@ -574,104 +552,6 @@ def resolve_lang_and_tessdata_args(tesseract_path: Path) -> tuple[str, str]:
         tess_dir = str(LOCAL_TESSDATA).replace("\\", "/")
         return "jpn+eng", f"--tessdata-dir {tess_dir}"
     return "eng", ""
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Read receipt image by OCR and append one row to kakeibo workbook."
-    )
-    parser.add_argument("--image", help="Receipt image path")
-    parser.add_argument("--image-dir", help="Input folder path containing receipt images")
-    parser.add_argument("--done-dir", help="Move successful images to this folder (default: <image-dir>/done)")
-    parser.add_argument("--ext", default="jpg,jpeg,png", help="Target extensions for --image-dir mode")
-    parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=0,
-        help="Maximum number of images to process in --image-dir mode (0: all)",
-    )
-    parser.add_argument(
-        "--skip-archive",
-        action="store_true",
-        help="Skip rebuilding yearly zip archives after batch processing",
-    )
-    parser.add_argument("--auto-crop", action="store_true", help="Auto-trim receipt margins before OCR")
-    parser.add_argument("--crop-margin", type=int, default=8, help="Margin for auto-crop (default: 8)")
-    parser.add_argument("--file", required=True, help="Target .xlsx path")
-    parser.add_argument("--sheet", help="Sheet name like R8.4")
-    parser.add_argument("--category", choices=list(CATEGORY_MAP.keys()))
-    parser.add_argument("--tesseract", help="Path to tesseract.exe")
-    parser.add_argument("--backup", action="store_true", help="Create backup before save")
-    parser.add_argument(
-        "--auto-store",
-        action="store_true",
-        help="For known store receipts, auto-fill and save without manual typing",
-    )
-    parser.add_argument(
-        "--non-interactive",
-        action="store_true",
-        help="Do not prompt; exit when auto-fill conditions are not met",
-    )
-    return parser.parse_args()
-
-
-def prepare_image_for_ocr(image_path: Path, args: argparse.Namespace) -> tuple[Path, Optional[Path]]:
-    """
-    必要ならレシート余白を自動トリミングした一時画像を返す。
-    戻り値: (OCRに使う画像パス, 後で削除する一時パス)
-    """
-    if not getattr(args, "auto_crop", False):
-        return image_path, None
-    try:
-        import receipt_auto_crop as rac  # local script
-        image = rac.imread_unicode(image_path)
-        if image is None:
-            return image_path, None
-        cropped = rac.process_image(image=image, use_deskew=True, margin=max(0, int(args.crop_margin)))
-        tmp = Path(tempfile.gettempdir()) / f"ocr_crop_{dt.datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jpg"
-        if rac.imwrite_unicode(tmp, cropped):
-            return tmp, tmp
-        return image_path, None
-    except Exception:
-        return image_path, None
-
-
-def ask(prompt: str, default: Optional[str] = None) -> str:
-    suffix = f" [{default}]" if default else ""
-    value = input(f"{prompt}{suffix}: ").strip()
-    if value:
-        return value
-    return default or ""
-
-
-def ask_int(prompt: str, default: Optional[int] = None) -> int:
-    d = str(default) if default is not None else None
-    while True:
-        raw = ask(prompt, d)
-        try:
-            return int(raw)
-        except ValueError:
-            print("数字で入力してください。")
-
-
-def ask_date(prompt: str, default: Optional[str] = None) -> str:
-    while True:
-        raw = ask(prompt, default)
-        normalized = normalize_date_text(raw)
-        if normalized is not None:
-            return normalized
-        print("日付は 6.1 のように 月.日 で入力してください。")
-
-
-def ask_yes_no(prompt: str, default_yes: bool = False) -> bool:
-    d = "y" if default_yes else "n"
-    while True:
-        raw = ask(prompt, d).lower()
-        if raw in ("y", "yes"):
-            return True
-        if raw in ("n", "no"):
-            return False
-        print("y か n を入力してください。")
 
 
 def preprocess_image(path: Path) -> Image.Image:
@@ -1486,38 +1366,6 @@ def guess_item(text: str, store: Optional[str] = None) -> str:
     return "レシート入力"
 
 
-def find_insert_row(ws) -> int:
-    for r in range(6, ws.max_row + 1):
-        is_date_empty = ws.cell(r, 1).value in (None, "")
-        is_item_empty = ws.cell(r, 2).value in (None, "")
-        has_amount = any(ws.cell(r, c).value not in (None, "") for c in range(3, 10))
-        if is_date_empty and is_item_empty and not has_amount:
-            return r
-    return ws.max_row + 1
-
-
-def maybe_copy_formula(ws, row: int, col: int) -> None:
-    if row <= 6:
-        return
-    if ws.cell(row, col).value not in (None, ""):
-        return
-    prev = ws.cell(row - 1, col).value
-    if isinstance(prev, str) and prev.startswith("="):
-        from openpyxl.formula.translate import Translator
-
-        origin = ws.cell(row - 1, col).coordinate
-        target = ws.cell(row, col).coordinate
-        ws.cell(row, col).value = Translator(prev, origin=origin).translate_formula(target)
-
-
-def ensure_formulas(ws, row: int) -> None:
-    for col in (10, 12, 14):
-        maybe_copy_formula(ws, row, col)
-
-
-def is_medical_item(item: str) -> bool:
-    return any(keyword in str(item or "") for keyword in MEDICAL_ITEM_KEYWORDS)
-
 
 def normalize_item_for_excel(item: str) -> str:
     item = str(item or "").strip()
@@ -1526,40 +1374,6 @@ def normalize_item_for_excel(item: str) -> str:
         return "三川イオン"
     return item
 
-
-def apply_takeda_green_font(ws, row: int, category: str, is_card: bool, has_note: bool) -> None:
-    """医者・薬局系の入力行だけ、指定セルを緑文字にする。"""
-    # 日付(col=1)は黒のままにする
-    target_cols = [2, CATEGORY_MAP[category]]
-    if is_card and category != "income":
-        target_cols.append(12)
-    if has_note:
-        target_cols.append(11)
-    for col in set(target_cols):
-        ws.cell(row, col).font = TAKEDA_GREEN_FONT
-
-
-def apply_standard_black_font(ws, row: int, category: str, is_card: bool, has_note: bool) -> None:
-    """通常店舗の入力が、直前行などの色を引き継がないよう黒文字に戻す。"""
-    target_cols = [2, CATEGORY_MAP[category]]
-    if is_card and category != "income":
-        target_cols.append(12)
-    if has_note:
-        target_cols.append(11)
-
-    for col in set(target_cols):
-        cell = ws.cell(row, col)
-        font = copy(cell.font)
-        font.color = Color(rgb="000000")
-        cell.font = font
-
-
-def should_highlight_amazon_note(note: str) -> bool:
-    normalized = normalize_match_text(note)
-    for product in AMAZON_HIGHLIGHT_PRODUCTS:
-        if normalize_match_text(product) in normalized:
-            return True
-    return False
 
 
 def should_highlight_iherb_note(note: str) -> bool:
@@ -1577,39 +1391,6 @@ def should_highlight_iherb_note(note: str) -> bool:
     return False
 
 
-def apply_amazon_orange_font(ws, row: int, category: str, is_card: bool, has_note: bool) -> None:
-    # 日付は変更せず、項目・金額・備考・クレカ列のみ色を付ける
-    target_cols = [2, CATEGORY_MAP[category]]
-    if is_card and category != "income":
-        target_cols.append(12)
-    if has_note:
-        target_cols.append(11)
-
-    for col in set(target_cols):
-        cell = ws.cell(row, col)
-        f = copy(cell.font)
-        f.color = AMAZON_HIGHLIGHT_COLOR
-        cell.font = f
-
-
-def last_entered_date(ws, row: int) -> str:
-    for r in range(row - 1, 5, -1):
-        value = ws.cell(r, 1).value
-        if value not in (None, ""):
-            return str(value).strip()
-    return ""
-
-
-def date_value_for_row(ws, row: int, date_text: str) -> Optional[str]:
-    date_text = str(date_text or "").strip()
-    normalized = normalize_date_text(date_text)
-    if date_text and normalized is None:
-        raise ValueError(f"日付形式が不正です: {date_text}")
-    date_text = normalized or ""
-    if date_text and last_entered_date(ws, row) == date_text:
-        return None
-    return date_text
-
 
 def format_note_for_excel(note: str) -> str:
     note = str(note or "").strip()
@@ -1621,578 +1402,204 @@ def format_note_for_excel(note: str) -> str:
     return note
 
 
-def validate_date_column(ws) -> None:
-    invalid: list[str] = []
-    for row in range(6, ws.max_row + 1):
-        value = ws.cell(row, 1).value
-        if value in (None, ""):
-            continue
-        if normalize_date_text(str(value)) is None:
-            invalid.append(f"A{row}={value}")
-    if invalid:
-        joined = ", ".join(invalid[:5])
-        raise ValueError(f"日付セルが不正です: {joined}")
+def parse_args():
+    parser = argparse.ArgumentParser(description="レシートOCR候補を作成し、原本照合済みの承認票だけを記帳します。")
+    images = parser.add_mutually_exclusive_group(required=True)
+    images.add_argument("--image", type=Path)
+    images.add_argument("--image-dir", type=Path)
+    parser.add_argument("--file", type=Path, required=True)
+    parser.add_argument("--plan-out", type=Path, help="新規の候補JSON。各 approved は false")
+    parser.add_argument("--approved-plan", type=Path, help="依頼者が原本と照合したJSON")
+    parser.add_argument("--move", action="store_true", help="承認票に従い、記帳検証後に画像を移動する")
+    parser.add_argument("--skip-archive", action="store_true")
+    parser.add_argument("--ext", default="jpg,jpeg,png")
+    parser.add_argument("--batch-size", type=int, default=0)
+    parser.add_argument("--auto-crop", action="store_true")
+    parser.add_argument("--crop-margin", type=int, default=8)
+    parser.add_argument("--tesseract", type=Path, default=DEFAULT_TESSERACT)
+    parser.add_argument("--category", choices=FOLDERS)
+    # Old scheduled invocations can still preview. These flags never authorize saving.
+    parser.add_argument("--backup", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--auto-store", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--non-interactive", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--done-dir", type=Path, help=argparse.SUPPRESS)
+    return parser.parse_args()
 
 
-def choose_sheet(wb, default_sheet: Optional[str]) -> str:
-    month_sheets = [ws.title for ws in wb.worksheets if ws.title.startswith("R")]
-    if default_sheet:
-        return default_sheet
-    print("入力先シート候補:")
-    for name in month_sheets:
-        print(f"- {name}")
-    if month_sheets:
-        return ask("シート名", month_sheets[-1])
-    return ask("シート名", wb.worksheets[0].title)
-
-
-def guess_sheet_from_date(wb, date_text: str) -> Optional[str]:
-    period = accounting_period_from_date_text(date_text)
-    if period is None:
+def guess_iso(month_day):
+    if not month_day:
         return None
-    _, month = period
-    for ws in wb.worksheets:
-        if ws.title.endswith(f".{month}"):
-            return ws.title
-    return None
-
-
-def choose_category(default: Optional[str], store: Optional[str] = None) -> str:
-    if default:
-        return default
-    if store == "pizza_calvo":
-        suggested = "food"
-    elif store == "apollo_station":
-        suggested = "gas"
-    else:
-        suggested = "other"
-    print("カテゴリ一覧: fixed / hobby / food / supplies / gas / other / income")
-    while True:
-        value = ask("カテゴリ", suggested).lower()
-        if value in CATEGORY_MAP:
-            return value
-        print("上の一覧から選んでください。")
-
-
-def create_backup(path: Path) -> Path:
-    stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = path.with_name(f"{path.stem}.backup_{stamp}{path.suffix}")
-    shutil.copy2(path, backup_path)
-    return backup_path
-
-
-def normalize_date_text(date_text: str) -> Optional[str]:
-    m = re.match(r"^\s*(\d{1,2})[\./-](\d{1,2})\s*$", str(date_text or "").strip())
-    if not m:
+    try:
+        month, day = map(int, month_day.split("."))
+    except ValueError:
         return None
-    month = int(m.group(1))
-    day = int(m.group(2))
-    if not (1 <= month <= 12 and 1 <= day <= 31):
-        return None
-    return f"{month}.{day}"
-
-
-def parse_month_day(date_text: str) -> Optional[tuple[int, int]]:
-    normalized = normalize_date_text(date_text)
-    if normalized is None:
-        return None
-    month_s, day_s = normalized.split(".")
-    month = int(month_s)
-    day = int(day_s)
-    return month, day
-
-
-def infer_year_for_month_day(month: int, day: int, now: dt.datetime) -> int:
-    """
-    年情報がない m.d から、現在日に最も近い西暦年を推定する。
-    年跨ぎ(12月/1月)の誤判定を減らすため。
-    """
-    candidates: list[tuple[float, int]] = []
-    for y in (now.year - 1, now.year, now.year + 1):
+    today = dt.date.today()
+    possibilities = []
+    for year in (today.year - 1, today.year, today.year + 1):
         try:
-            d = dt.datetime(y, month, day)
+            possibilities.append(dt.date(year, month, day))
         except ValueError:
             continue
-        diff = abs((d - now).days)
-        candidates.append((diff, y))
-    if not candidates:
-        return now.year
-    candidates.sort(key=lambda x: x[0])
-    return candidates[0][1]
+    return min(possibilities, key=lambda day: abs((day - today).days)).isoformat() if possibilities else None
 
 
-def accounting_period_from_date_text(date_text: str) -> Optional[tuple[int, int]]:
-    """
-    20日締め(20日〜翌19日)の期間ラベル(yy, mm)を返す。
-    例:
-    - 2026/05/16 -> (26, 4)
-    - 2026/05/20 -> (26, 5)
-    - 2026/01/10 -> (25, 12)
-    """
-    md = parse_month_day(date_text)
-    if md is None:
-        return None
-    month, day = md
-    now = dt.datetime.now()
-    year = infer_year_for_month_day(month, day, now)
-
-    if day >= 20:
-        period_year = year
-        period_month = month
-    else:
-        if month == 1:
-            period_year = year - 1
-            period_month = 12
-        else:
-            period_year = year
-            period_month = month - 1
-    return period_year % 100, period_month
-
-
-def month_folder_label_from_date(date_text: str) -> str:
-    """
-    家計簿の日付(例: 4.11)から、20日締め基準のフォルダ名(例: 26.03)を作る。
-    """
-    period = accounting_period_from_date_text(date_text)
-    if period is not None:
-        yy, mm = period
-        return f"{yy:02d}.{mm:02d}"
-    now = dt.datetime.now()
-    return f"{now.year % 100:02d}.{now.month:02d}"
-
-
-def rebuild_year_zip(done_dir: Path, yy: str) -> Path:
-    """
-    done配下のカテゴリフォルダから、対象年(yy)の月フォルダ(yy.mm)を
-    1つのzipへ再作成する。
-    """
-    archive_dir = done_dir / "_年次アーカイブ"
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = archive_dir / f"{yy}.zip"
-
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for category_dir in done_dir.iterdir():
-            if not category_dir.is_dir():
-                continue
-            if category_dir.name.startswith("_"):
-                continue
-            for month_dir in category_dir.iterdir():
-                if not month_dir.is_dir():
-                    continue
-                if not month_dir.name.startswith(f"{yy}."):
-                    continue
-                for f in month_dir.iterdir():
-                    if not f.is_file():
-                        continue
-                    rel = f.relative_to(done_dir)
-                    zf.write(f, arcname=str(rel))
-    return zip_path
-
-
-def process_single_image(
-    image_path: Path,
-    book_path: Path,
-    tesseract_path: Path,
-    args: argparse.Namespace,
-) -> tuple[bool, str, Optional[str], Optional[str]]:
-    print("OCR実行中...")
-    ocr_image_path, temp_path = prepare_image_for_ocr(image_path, args)
-    try:
-        text = ocr_text(ocr_image_path, tesseract_path)
-        raw_text = ocr_text_raw_full(ocr_image_path, tesseract_path)
-    except Exception as exc:
-        if temp_path and temp_path.exists():
+def preview_receipt(image, args):
+    identity = digest(image)
+    with tempfile.TemporaryDirectory(prefix="kakeibo-ocr-") as temp:
+        ocr_image = image
+        if args.auto_crop:
             try:
-                temp_path.unlink()
-            except Exception:
+                import receipt_auto_crop as crop
+                original = crop.imread_unicode(image)
+                if original is not None:
+                    output = Path(temp) / "cropped.jpg"
+                    cropped = crop.process_image(original, use_deskew=True, margin=max(0, args.crop_margin))
+                    if crop.imwrite_unicode(output, cropped):
+                        ocr_image = output
+            except (ImportError, OSError, ValueError):
                 pass
-        return False, f"OCR失敗: {exc}", None, None
+        record = {"source": str(image), "sha256": identity, "approved": False, "entry": {}}
+        try:
+            candidate = extract_candidate(ocr_image, args.tesseract, args.category)
+        except (RuntimeError, OSError, ValueError):
+            record["status"] = "OCR失敗。原本照合が必要"
+            return record
+    if digest(image) != identity:
+        raise ValueError("OCR中に画像が変わりました。再プレビューしてください。")
+    record["entry"] = candidate
+    record["sheet_candidate"] = sheet_for(dt.date.fromisoformat(candidate["date"])) if candidate["date"] else None
+    return record
+
+
+def extract_candidate(ocr_image_path, tesseract_path, category_override):
+    text = ocr_text(ocr_image_path, tesseract_path)
+    raw_text = ocr_text_raw_full(ocr_image_path, tesseract_path)
     combined_text = text + "\n" + raw_text
     store = detect_store(combined_text)
-
-    # 店舗判定が崩れた時の救済: ピザカルボだけ追加判定する
     if store is None:
-        pizza_note_probe = guess_pizza_note(combined_text, ocr_image_path, tesseract_path)
-        pizza_amt_probe = guess_amount_for_pizza_calvo(combined_text)
-        pizza_date_probe = guess_date_for_pizza_calvo(combined_text)
-        pizza_hint_score = 0
-        if "軽減税率" in combined_text:
-            pizza_hint_score += 1
-        if "お預り" in combined_text or "おつり" in combined_text:
-            pizza_hint_score += 1
-        if "受付番号" in combined_text or "pos:001" in normalize_text(combined_text):
-            pizza_hint_score += 1
-        if pizza_note_probe and "不明" not in pizza_note_probe:
-            pizza_hint_score += 1
-        if pizza_amt_probe is not None and 700 <= int(pizza_amt_probe) <= 4000:
-            pizza_hint_score += 1
-        # OCR崩れで店名だけ消えるケース向け: 日付+金額+メニューが揃えば確定
-        pizza_triplet_ready = (
-            bool(re.match(r"^\d{1,2}\.\d{1,2}$", str(pizza_date_probe or "").strip()))
-            and pizza_amt_probe is not None
-            and 700 <= int(pizza_amt_probe) <= 4000
-            and bool(pizza_note_probe)
-            and "不明" not in pizza_note_probe
-        )
-        if pizza_hint_score >= 3 or pizza_triplet_ready:
+        pizza_note = guess_pizza_note(combined_text, ocr_image_path, tesseract_path)
+        pizza_amount = guess_amount_for_pizza_calvo(combined_text)
+        pizza_date = guess_date_for_pizza_calvo(combined_text)
+        clues = sum(("軽減税率" in combined_text, "お預り" in combined_text or "おつり" in combined_text,
+                     "受付番号" in combined_text or "pos:001" in normalize_text(combined_text),
+                     bool(pizza_note and "不明" not in pizza_note),
+                     pizza_amount is not None and 700 <= pizza_amount <= 4000))
+        if clues >= 3 or (pizza_date and pizza_amount is not None and 700 <= pizza_amount <= 4000
+                         and pizza_note and "不明" not in pizza_note):
             store = "pizza_calvo"
-
+    date_string = guess_date(combined_text)
     if store == "amazon_order":
-        today = dt.date.today()
-        guessed_date = f"{today.month}.{today.day}"
+        amount = guess_amount_for_amazon(combined_text)
+        note = guess_amazon_note(combined_text)
+        category, card = "supplies", True
     elif store == "iherb_order":
-        today = dt.date.today()
-        guessed_date = f"{today.month}.{today.day}"
+        amount = guess_amount_for_iherb(combined_text)
+        note = guess_iherb_note(combined_text)
+        category, card = "supplies", True
     elif store == "pizza_calvo":
-        guessed_date = guess_date_for_pizza_calvo(combined_text)
+        date_string = guess_date_for_pizza_calvo(combined_text)
+        amount = guess_amount_for_pizza_calvo(combined_text)
+        note = guess_pizza_note(combined_text, ocr_image_path, tesseract_path)
+        category, card = "food", True
     elif store == "apollo_station":
-        date_hint = ocr_text_for_apollo_date(ocr_image_path, tesseract_path)
-        guessed_date = guess_date_for_apollo(combined_text + "\n" + date_hint)
+        date_string = guess_date_for_apollo(combined_text + "\n" + ocr_text_for_apollo_date(ocr_image_path, tesseract_path))
+        amount = stabilize_apollo_amount(combined_text, guess_amount_for_apollo(combined_text))
+        note = guess_gas_note(combined_text)
+        category, card = "gas", True
     elif store == "takeda_dental":
-        guessed_date = guess_date_for_takeda(combined_text)
+        date_string = guess_date_for_takeda(combined_text)
+        amount = guess_amount_for_takeda(combined_text)
+        note = "定期検診"
+        category, card = "other", False
     else:
-        guessed_date = guess_date(combined_text)
-    if store == "amazon_order":
-        guessed_amount = guess_amount_for_amazon(combined_text)
-    elif store == "iherb_order":
-        guessed_amount = guess_amount_for_iherb(combined_text)
-    elif store == "pizza_calvo":
-        guessed_amount = guess_amount_for_pizza_calvo(combined_text)
-    elif store == "apollo_station":
-        guessed_amount = guess_amount_for_apollo(combined_text)
-        guessed_amount = stabilize_apollo_amount(combined_text, guessed_amount)
-    elif store == "takeda_dental":
-        guessed_amount = guess_amount_for_takeda(combined_text)
-    else:
-        guessed_amount = guess_amount(combined_text)
-    guessed_item = guess_item(combined_text, store)
-    guessed_note = guess_note(combined_text, store)
-    if store == "amazon_order":
-        guessed_note = guess_amazon_note(combined_text)
-    elif store == "iherb_order":
-        guessed_note = guess_iherb_note(combined_text)
-    elif store == "pizza_calvo":
-        guessed_note = guess_pizza_note(combined_text, ocr_image_path, tesseract_path)
-    elif store == "apollo_station":
-        guessed_note = guess_gas_note(combined_text)
-    elif store == "takeda_dental":
-        guessed_note = "定期検診"
-
-    print("OCR候補:")
-    if store:
-        print(f"- 店舗判定: {store}")
-    print(f"- 日付: {guessed_date}")
-    print(f"- 項目: {guessed_item}")
-    print(f"- 金額: {guessed_amount if guessed_amount is not None else '未検出'}")
-    print(f"- 備考: {guessed_note}")
-
-    try:
-        wb = load_workbook(book_path)
-    except Exception as exc:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        return False, f"Excel読込失敗: {exc}", None, None
-    auto_ready = args.auto_store and store is not None and guessed_amount is not None
-    guessed_sheet = args.sheet or guess_sheet_from_date(wb, guessed_date)
-
-    if args.non_interactive and not auto_ready:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        return False, "自動入力条件不足（店判定または金額判定）", None, None
-
-    if args.non_interactive:
-        if guessed_sheet is None:
-            if temp_path and temp_path.exists():
-                try:
-                    temp_path.unlink()
-                except Exception:
-                    pass
-            return False, "自動入力条件不足（シート特定不可）", None, None
-        sheet_name = guessed_sheet
-    elif args.auto_store and store:
-        sheet_name = guessed_sheet or choose_sheet(wb, None)
-    else:
-        sheet_name = choose_sheet(wb, args.sheet)
-    if sheet_name not in wb.sheetnames:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        return False, f"シートが見つかりません: {sheet_name}", None, None
-    ws = wb[sheet_name]
-
-    if auto_ready:
-        date_text = guessed_date
-        if store == "pizza_calvo":
-            item = "ピザカルボ"
-            category = args.category or "food"
-        elif store == "apollo_station":
-            item = APOLLO_ITEM_NAME
-            category = args.category or "gas"
-        elif store == "amazon_order":
-            item = AMAZON_ITEM_NAME
-            category = args.category or "supplies"
-        elif store == "iherb_order":
-            item = IHERB_ITEM_NAME
-            category = args.category or "supplies"
-        elif store == "takeda_dental":
-            item = TAKEDA_ITEM_NAME
-            category = args.category or "other"
-        else:
-            item = guessed_item
-            category = args.category or "other"
-        amount = guessed_amount
-        if store in ("pizza_calvo", "apollo_station", "amazon_order", "iherb_order"):
-            is_card = True
-        elif store == "takeda_dental":
-            is_card = False
-        else:
-            is_card = (guess_payment_method(combined_text) == "クレジット")
-        note = format_note_for_excel(guessed_note)
-        print("自動入力モードで確定します。")
-        print(
-            f"シート: {sheet_name} / 日付: {date_text} / 項目: {item} / "
-            f"カテゴリ: {category} / 金額: {amount} / 備考: {note}"
-        )
-    else:
-        if args.auto_store and store and guessed_amount is None:
-            print("金額を自動判定できなかったため、手動入力に切り替えます。")
-        date_text = ask_date("日付", guessed_date)
-        if store == "pizza_calvo":
-            default_item = "ピザカルボ"
-        elif store == "apollo_station":
-            default_item = APOLLO_ITEM_NAME
-        elif store == "amazon_order":
-            default_item = AMAZON_ITEM_NAME
-        elif store == "iherb_order":
-            default_item = IHERB_ITEM_NAME
-        elif store == "takeda_dental":
-            default_item = TAKEDA_ITEM_NAME
-        else:
-            default_item = guessed_item
-        item = ask("項目", default_item)
-        category = choose_category(args.category, store)
-        amount = ask_int("金額", guessed_amount if guessed_amount is not None else None)
-        if store in ("pizza_calvo", "apollo_station", "amazon_order", "iherb_order"):
-            default_card = True
-        elif store == "takeda_dental":
-            default_card = False
-        else:
-            default_card = True
-        is_card = ask_yes_no("クレカ購入なら y", default_card)
-        note = format_note_for_excel(ask("備考 (空でもOK)", guessed_note))
-
-    normalized_date_text = normalize_date_text(date_text)
-    if normalized_date_text is None:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        return False, f"日付形式が不正です: {date_text}", None, None
-    date_text = normalized_date_text
-
-    row = find_insert_row(ws)
-    ensure_formulas(ws, row)
-
-    item = normalize_item_for_excel(item)
-    ws.cell(row, 1).value = date_value_for_row(ws, row, date_text)
-    ws.cell(row, 2).value = item
-
-    for col in range(3, 10):
-        if col != 9:
-            ws.cell(row, col).value = None
-
-    ws.cell(row, CATEGORY_MAP[category]).value = amount
-    if is_card and category != "income":
-        ws.cell(row, 12).value = amount
-    if note:
-        ws.cell(row, 11).value = note
-    apply_standard_black_font(ws, row, category, is_card, bool(note))
-    if store == "takeda_dental" or is_medical_item(item):
-        apply_takeda_green_font(ws, row, category, is_card, bool(note))
-    if store == "amazon_order" and should_highlight_amazon_note(note):
-        apply_amazon_orange_font(ws, row, category, is_card, bool(note))
+        amount = guess_amount(combined_text)
+        note = guess_note(combined_text, store)
+        category, card = "other", (guess_payment_method(combined_text) == "クレジット")
+    note = format_note_for_excel(note)
+    candidate = {
+        "kind": "review_amazon" if store == "amazon_order" else "regular",
+        "date": guess_iso(date_string),
+        "item": normalize_item_for_excel(guess_item(combined_text, store)),
+        "category": category_override or category, "amount": amount, "card": card, "note": note,
+    }
     if store == "iherb_order" and should_highlight_iherb_note(note):
-        apply_amazon_orange_font(ws, row, category, is_card, bool(note))
+        candidate["color"] = "orange"
+    return candidate
 
+
+def rebuild_year_zip(done_dir, year):
+    archive_dir = done_dir / "_年次アーカイブ"
+    archive_dir.mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=archive_dir, suffix=".zip", prefix=".kakeibo-")
+    os.close(fd)
+    stage = Path(name)
     try:
-        validate_date_column(ws)
-        print("入力プレビュー:")
-        print(f"- ファイル: {book_path}")
-        print(f"- シート: {sheet_name} / 行: {row}")
-        print(f"- 日付: {date_text} / 項目: {item}")
-        print(f"- カテゴリ: {category} / 金額: {amount} / クレカ: {'yes' if is_card else 'no'}")
-        print(f"- 備考: {note if note else '(なし)'}")
-        if store == "takeda_dental" or is_medical_item(item):
-            print("- 文字色: 医療機関のため緑")
-        elif store == "amazon_order" and should_highlight_amazon_note(note):
-            print("- 文字色: Amazon強調対象のためオレンジ")
-        elif store == "iherb_order" and should_highlight_iherb_note(note):
-            print("- 文字色: iHerb強調対象のためオレンジ")
-        else:
-            print("- 文字色: 通常の黒")
-        wb.save(book_path)
-    except Exception as exc:
-        if temp_path and temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        return False, f"Excel保存失敗: {exc}", None, None
-
-    print(f"追記完了: {book_path}")
-    print(
-        f"シート: {sheet_name} / 行: {row} / 金額: {amount} / カテゴリ: {category} / クレカ: {'yes' if is_card else 'no'}"
-    )
-    if temp_path and temp_path.exists():
-        try:
-            temp_path.unlink()
-        except Exception:
-            pass
-    month_label = month_folder_label_from_date(date_text)
-    return True, "OK", category, month_label
+        with zipfile.ZipFile(stage, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for category in FOLDERS.values():
+                for period_dir in (done_dir / category).glob(f"{year:02d}.*"):
+                    if period_dir.is_dir():
+                        for image in sorted(period_dir.iterdir()):
+                            if image.is_file() and image.suffix.lower() in {".jpg", ".jpeg", ".png"}:
+                                archive.write(image, image.relative_to(done_dir))
+        with zipfile.ZipFile(stage) as archive:
+            if archive.testzip() is not None:
+                raise ValueError("年次ZIPの読戻しに失敗しました。")
+        os.replace(stage, archive_dir / f"{year:02d}.zip")
+    finally:
+        stage.unlink(missing_ok=True)
 
 
-def list_target_images(image_dir: Path, ext_raw: str) -> list[Path]:
-    exts = {("." + e.strip().lower().lstrip(".")) for e in ext_raw.split(",") if e.strip()}
-    if not exts:
-        exts = {".jpg", ".jpeg", ".png"}
-    return sorted(
-        p for p in image_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in exts
-    )
-
-
-def process_batch(args: argparse.Namespace, book_path: Path, tesseract_path: Path) -> int:
-    image_dir = Path(args.image_dir).expanduser()
-    if not image_dir.exists() or not image_dir.is_dir():
-        print(f"入力フォルダが見つかりません: {image_dir}")
-        return 1
-
-    done_dir = Path(args.done_dir).expanduser() if args.done_dir else (image_dir / "done")
-    done_dir.mkdir(parents=True, exist_ok=True)
-
-    targets = list_target_images(image_dir, args.ext)
-    if not targets:
-        print(f"対象画像がありません: {image_dir}")
-        return 0
-    total_targets = len(targets)
-    if args.batch_size is not None and args.batch_size < 0:
-        print("--batch-size は 0 以上を指定してください。")
-        return 1
-    if args.batch_size:
-        targets = targets[:args.batch_size]
-
-    print(f"一括処理開始: {len(targets)}件")
-    if len(targets) < total_targets:
-        print(f"小分け処理: 全{total_targets}件中、先頭{len(targets)}件だけ処理します。")
-        print("残りは次回実行で処理されます。")
-    print(f"入力フォルダ: {image_dir}")
-    print(f"完了移動先: {done_dir}")
-
-    if args.backup:
-        try:
-            backup_path = create_backup(book_path)
-            print(f"バックアップ作成: {backup_path}")
-        except Exception as exc:
-            print(f"バックアップ作成をスキップしました: {exc}")
-
-    success = 0
-    failures: list[tuple[str, str]] = []
-    updated_years: set[str] = set()
-
-    for image_path in targets:
-        print("")
-        print(f"--- 処理中: {image_path.name} ---")
-        ok, msg, category, month_label = process_single_image(image_path, book_path, tesseract_path, args)
-        if ok:
-            category_key = category or "other"
-            category_dir = done_dir / CATEGORY_FOLDER_JA.get(category_key, "その他")
-            month_dir = category_dir / (month_label or month_folder_label_from_date(""))
-            month_dir.mkdir(parents=True, exist_ok=True)
-            dest = month_dir / image_path.name
-            if dest.exists():
-                stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
-                dest = month_dir / f"{image_path.stem}_{stamp}{image_path.suffix}"
-            try:
-                shutil.move(str(image_path), str(dest))
-                success += 1
-                print(f"完了画像を移動: {dest}")
-                updated_years.add((month_label or month_folder_label_from_date(""))[:2])
-            except Exception as exc:
-                failures.append((image_path.name, f"done移動失敗: {exc}"))
-                print(f"done移動に失敗: {exc}")
-        else:
-            failures.append((image_path.name, msg))
-            print(f"失敗: {msg}")
-
-    print("")
-    print("===== 一括処理サマリ =====")
-    print(f"成功件数: {success}")
-    print(f"失敗件数: {len(failures)}")
-    print(f"完了移動先: {done_dir}")
-    if updated_years and args.skip_archive:
-        print("年次アーカイブ更新: スキップ (--skip-archive)")
-    elif updated_years:
-        print("年次アーカイブ更新:")
-        for yy in sorted(updated_years):
-            try:
-                zip_path = rebuild_year_zip(done_dir, yy)
-                print(f"- {yy}: {zip_path}")
-            except Exception as exc:
-                print(f"- {yy}: 更新失敗 ({exc})")
-    if failures:
-        print("失敗一覧:")
-        for name, reason in failures:
-            print(f"- {name}: {reason}")
-
-    return 0 if not failures else 1
-
-
-def main() -> int:
+def main():
     args = parse_args()
-    if bool(args.image) == bool(args.image_dir):
-        print("--image または --image-dir のどちらか一方を指定してください。")
-        return 1
-
-    book_path = Path(args.file).expanduser()
-    if not book_path.exists():
-        print(f"Excelが見つかりません: {book_path}")
-        return 1
-
-    tesseract_path = Path(args.tesseract) if args.tesseract else DEFAULT_TESSERACT
-    if not tesseract_path.exists():
-        print(f"tesseract.exe が見つかりません: {tesseract_path}")
-        return 1
-
-    if args.image_dir:
-        return process_batch(args, book_path, tesseract_path)
-
-    image_path = Path(args.image).expanduser()
-    if not image_path.exists():
-        print(f"画像が見つかりません: {image_path}")
-        return 1
-
-    if args.backup:
-        try:
-            backup_path = create_backup(book_path)
-            print(f"バックアップ作成: {backup_path}")
-        except Exception as exc:
-            print(f"バックアップ作成をスキップしました: {exc}")
-
-    ok, msg, _category, _month_label = process_single_image(image_path, book_path, tesseract_path, args)
-    if not ok:
-        print(msg)
-        return 1
-    return 0
+    try:
+        book = args.file.resolve(strict=True)
+        root = (args.image_dir or args.image.parent).resolve(strict=True)
+        if args.done_dir and args.done_dir.resolve() != root / "done":
+            raise ValueError("画像保管先は未入力フォルダー直下の done に限定します。")
+        if args.approved_plan:
+            if args.image or args.plan_out:
+                raise ValueError("承認票の適用には --image-dir を指定してください。")
+            plan = json.loads(args.approved_plan.read_text(encoding="utf-8-sig"))
+            result = apply_receipt_plan(book, root, plan, move=args.move)
+            archive_failed = 0
+            if args.move and result["moved"] and not args.skip_archive:
+                years = {period(dt.date.fromisoformat(row["entry"]["date"])).year % 100
+                         for row in plan["receipts"] if row.get("approved") is True}
+                for year in sorted(years):
+                    try:
+                        rebuild_year_zip(root / "done", year)
+                    except (OSError, ValueError):
+                        archive_failed += 1
+            result["archive_errors"] = archive_failed
+            print(json.dumps(result, ensure_ascii=True, indent=2))
+            return int(bool(result["move_errors"] or archive_failed))
+        if args.move:
+            raise ValueError("画像移動には --approved-plan が必要です。")
+        if args.batch_size < 0:
+            raise ValueError("--batch-size は0以上にしてください。")
+        valid_extensions = {".jpg", ".jpeg", ".png"}
+        extensions = {"." + ext.strip().lower().lstrip(".") for ext in args.ext.split(",")} & valid_extensions
+        if args.image:
+            images = [args.image.resolve(strict=True)]
+        else:
+            images = sorted(image for image in root.iterdir() if image.is_file() and image.suffix.lower() in extensions)
+            if args.batch_size:
+                images = images[:args.batch_size]
+        if images and not args.tesseract.is_file():
+            raise ValueError("Tesseract実行ファイルを確認できません。")
+        if any(image.resolve().parent != root or image.suffix.lower() not in valid_extensions for image in images):
+            raise ValueError("画像は指定フォルダー直下の JPG/JPEG/PNG に限定します。")
+        plan = {"version": 1, "workbook": str(book), "receipt_root": str(root),
+                "receipts": [preview_receipt(image.resolve(), args) for image in images]}
+        output = json.dumps(plan, ensure_ascii=True, indent=2)
+        if args.plan_out:
+            with args.plan_out.open("x", encoding="utf-8") as stream:
+                stream.write(output + "\n")
+        else:
+            print(output)
+        return 0
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError) as exc:
+        raise SystemExit(f"停止: {exc}") from exc
 
 
 if __name__ == "__main__":

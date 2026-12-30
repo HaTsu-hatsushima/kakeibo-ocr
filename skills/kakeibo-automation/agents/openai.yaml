@@ -1,0 +1,4 @@
+interface:
+  display_name: "家計簿自動化"
+  short_description: "レシートOCRと家計簿Excel入力を安全に自動運用"
+  default_prompt: "Use $kakeibo-automation to process receipt images into the household Excel workbook safely."

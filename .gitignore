@@ -7,3 +7,5 @@ __pycache__/
 input/
 output/
 done/
+.prechange/
+*.kakeibo-plan.json
